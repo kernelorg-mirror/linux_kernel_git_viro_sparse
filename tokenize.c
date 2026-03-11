@@ -441,10 +441,7 @@ static inline int nextchar(stream_t *stream)
 
 	if (offset < stream->size) {
 		int c = stream->buffer[offset++];
-		static const char special[256] = {
-			['\t'] = 1, ['\r'] = 1, ['\n'] = 1, ['\\'] = 1
-		};
-		if (!special[c]) {
+		if (c >= ' ' && c != '\\') {
 			stream->offset = offset;
 			stream->pos++;
 			return c;
