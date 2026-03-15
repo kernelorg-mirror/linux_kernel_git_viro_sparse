@@ -91,17 +91,6 @@ static const char **dirafter_includepath = includepath + 3;
 		stream->protect = NULL;	\
 	} while(0)
 
-static struct token *alloc_token(struct position *pos)
-{
-	struct token *token = __alloc_token(0);
-
-	token->pos.stream = pos->stream;
-	token->pos.line = pos->line;
-	token->pos.pos = pos->pos;
-	token->pos.whitespace = 1;
-	return token;
-}
-
 /* Expand symbol 'sym' at '*list' */
 static int expand(struct token **, struct symbol *);
 
@@ -231,17 +220,32 @@ static inline int expand_one_symbol(struct token **list)
 	}
 }
 
+static struct token *skip_untaints(struct token *token)
+{
+	bool whitespace = false, newline = false;
+	do {
+		token->ident->tainted = 0;
+		if (token->pos.whitespace)
+			whitespace = true;
+		if (token->pos.newline)
+			newline = true;
+		token = token->next;
+	} while (token_type(token) == TOKEN_UNTAINT);
+	if (token_type(token) != TOKEN_EOF) {
+		if (whitespace)
+			token->pos.whitespace = 1;
+		if (newline)
+			token->pos.newline = 1;
+	}
+	return token;
+}
+
 static inline struct token *scan_next(struct token **where)
 {
 	struct token *token = *where;
 	if (token_type(token) != TOKEN_UNTAINT)
 		return token;
-	do {
-		token->ident->tainted = 0;
-		token = token->next;
-	} while (token_type(token) == TOKEN_UNTAINT);
-	*where = token;
-	return token;
+	return *where = skip_untaints(token);
 }
 
 static void expand_list(struct token **list)
@@ -678,10 +682,94 @@ static bool skip_va_opt(struct arg *args, struct ident *expanding)
 	return eof_token(arg);
 }
 
+/*
+ * substitute(): handle macro expansion.
+ * Notionally we should
+ *	Copy the body of macro
+ *	Replace the occurrences of parameters within it with actual
+ *	arguments, placemarker tokens, stringified forms of actual
+ *	arguments or with results of their full expansion, depending
+ *	upon the context.
+ *	Remove all occurrences of ## operator, merging the tokens that
+ *	precede and follow those.  Placemarkers are neutral elements
+ *	wrt merge.
+ *	Remove all remaining placemarkers.
+ * Naive implementation would involve walking the list many times, which
+ * is obviously costly.  Fortunately, it's possible to do everything in
+ * one pass.  Since we have already determined the context for all
+ * occurrences of parameters back when we processed the defintion, the
+ * only tricky part is in handling of ## operators.  We evaluate them
+ * in left-to-right order (standard explicitly leaves implementation free
+ * to choose any, but left-to-right is the usual variant).  Another
+ * unspecified thing is what to do if body of a macro has two adjacent
+ * ## operators without any tokens in between; interpretation varies
+ * between the implementations and we follow gcc here - treat those as
+ * a single ##.
+ * That results in a nice property - if all ## to the left of some token
+ * have already been processed, all tokens to the left of that one are
+ * not going to be affected by the remaining ##.  Moreover, any placemarkers
+ * to the left of that token are going to quietly disappear.
+ * That allows to build the list iteratively, with the part already
+ * constructed containing neither parameters, nor ##, nor placemarkers -
+ * only whitespace and normal tokens.  Consider the next tokens (possibly
+ * with preceding whitespace) coming from body or from argument substitution.
+ * Since concatenation consumes adjacent whitespace, we can ignore the
+ * preceding whitespace for ##.
+ * Let's denote whitespace as w, placemarker as P, ## as C and any other
+ * token as T. Rules:
+ *	<list> T:	<list, T>
+ *	<list> wT:	<list, wT>
+ *	<list> C T	merge T into the last token of list
+ *	<list> C wT	merge T into the last token of list (## consumes whitespace)
+ *	<list> C P	<list> (placemarker is the right neutral)
+ *	<list> C wP	<list>
+ *	<list> P T:	<list, T> (we can remove that placemarker immediately)
+ *	<list> P wT:	<list, wT>
+ *	<list> P P:	<list> P
+ *	<list> P wP:	<list> wP
+ *	<list> wP T:	<list, wT>
+ *	<list> wP wT:	<list, wT>
+ *	<list> wP P:	<list> wP
+ *	<list> wP wP:	<list> wP
+ *	<list> P C T:	<list, T> (placemarker is the left neutral)
+ *	<list> P C wT:	<list, T>
+ *	<list> P C P:	<list> P
+ *	<list> P C wP:	<list> P
+ *	<list> wP C T:	<list, wT>
+ *	<list> wP C wT:	<list, wT>
+ *	<list> wP C P:	<list> wP
+ *	<list> wP C wP:	<list> wP
+ * In other words, the next step is determined by at most 3 following tokens.
+ * So we need to keep track of at most two tokens past the already constructed
+ * list and there are only 6 possible sequences for those:
+ *	empty, P, wP, C, P C, wP C.
+ * In other words, we need to keep track of the already built list + already
+ * observed suffix from the set above.  Rules above are easy to express in
+ * those terms - incoming token is either acted upon or added to the suffix.
+ * Note that suffix always matches w?P?( C)?, so it can be encoded as a simple
+ * bitmap; we get better code generation that way.
+ */
+enum {
+	Placemarker = 1,
+	Whitespace = 2,
+	Concat = 4,
+};
+
+static int placemarker(int suffix, const struct token *body)
+{
+	// if suffix ends with C, strip it off
+	if (suffix & Concat)
+		return suffix & ~Concat;
+	// ... otherwise add P or wP to the suffix
+	if (body->pos.whitespace)
+		suffix |= Whitespace;
+	return suffix | Placemarker;
+}
+
 static struct token **substitute(struct token **list, const struct token *body, struct arg *args)
 {
 	struct position *base_pos = &(*list)->pos;
-	enum {Normal, Placeholder, Concat} state = Normal, saved_state = Normal;
+	int suffix = 0, saved_suffix = 0;
 	struct ident *expanding = (*list)->ident;
 	struct token **saved_list = NULL, *va_opt_list;
 
@@ -698,17 +786,14 @@ static struct token **substitute(struct token **list, const struct token *body, 
 
 			arg = do_argument(body, args, expanding);
 			if (!arg || eof_token(arg)) {
-				if (state == Concat)
-					state = Normal;
-				else
-					state = Placeholder;
+				suffix = placemarker(suffix, body);
 				continue;
 			}
-			if (state == Concat && merge(containing_token(list), arg)) {
+			if (suffix == Concat && merge(containing_token(list), arg)) {
 				arg = arg->next;
 				if (eof_token(arg)) {
 					// merged the sole token in
-					state = Normal;
+					suffix = 0;
 					continue;
 				}
 				inserted_at = NULL;
@@ -721,16 +806,16 @@ static struct token **substitute(struct token **list, const struct token *body, 
 				list = copy(list, arg);
 			if (inserted_at) {
 				struct token *p = *inserted_at;
-				p->pos.whitespace = body->pos.whitespace;
+				p->pos.whitespace = 0;
 				p->pos.newline = 0;
+				if (suffix & Whitespace ||
+				    (!(suffix & Concat) && body->pos.whitespace))
+					p->pos.whitespace = 1;
 			}
-			state = Normal;
+			suffix = 0;
 			continue;
 		} else if (token_type(body) == TOKEN_CONCAT) {
-			if (state == Placeholder)
-				state = Normal;
-			else
-				state = Concat;
+			suffix |= Concat;
 			continue;
 		} else if (token_type(body) == TOKEN_GNU_KLUDGE) {
 			const struct token *t = body;
@@ -744,10 +829,7 @@ static struct token **substitute(struct token **list, const struct token *body, 
 			 * otherwise we act as if the kludge didn't exist.
 			 */
 			if (handle_kludge(&body, args)) {
-				if (state == Concat)
-					state = Normal;
-				else
-					state = Placeholder;
+				suffix = placemarker(suffix, body);
 				continue;
 			}
 			added = dup_token(t, base_pos);
@@ -756,10 +838,7 @@ static struct token **substitute(struct token **list, const struct token *body, 
 			// entering va_opt?
 			if (!is_end_va_opt(body)) {
 				if (skip_va_opt(args, expanding)) {
-					if (state == Concat)
-						state = Normal;
-					else
-						state = Placeholder;
+					suffix = placemarker(suffix, body);
 					continue;
 				}
 				body = body->va_opt_linkage;
@@ -777,12 +856,12 @@ static struct token **substitute(struct token **list, const struct token *body, 
 				added = stringify(va_opt_list);
 			}
 			list = saved_list;
-			state = saved_state;
+			suffix = saved_suffix;
 		} else if (token_type(body) == TOKEN_VA_OPT_STR) {
 			// entering #va_opt
 			if (!skip_va_opt(args, expanding)) {
-				saved_state = state;
-				state = Normal;
+				saved_suffix = suffix;
+				suffix = 0;
 				saved_list = list;
 				list = &va_opt_list;
 				body = body->va_opt_linkage;
@@ -798,11 +877,15 @@ static struct token **substitute(struct token **list, const struct token *body, 
 		 * if we got to doing real concatenation, we already have
 		 * added something into the list, so containing_token() is OK.
 		 */
-		if (state != Concat || !merge(containing_token(list), added)) {
+		if (suffix != Concat || !merge(containing_token(list), added)) {
 			*list = added;
 			list = &added->next;
+			if (suffix & Concat)
+				added->pos.whitespace = 0;
+			if (suffix & Whitespace)
+				added->pos.whitespace = 1;
 		}
-		state = Normal;
+		suffix = 0;
 	}
 	return list;
 }
@@ -826,12 +909,14 @@ static int expand(struct token **list, struct symbol *sym)
 	tail = substitute(list, expansion, args);
 	/*
 	 * Note that it won't be eof - at least TOKEN_UNTAINT will be there.
-	 * We still can lose the newline flag if the sucker expands to nothing,
-	 * but the price of dealing with that is probably too high (we'd need
-	 * to collect the flags during scan_next())
+	 * We still can lose the whitespace information in the end of list,
+	 * but that's deliberate - we match clang behaviour here.
 	 */
-	(*list)->pos.newline = token->pos.newline;
-	(*list)->pos.whitespace = token->pos.whitespace;
+	struct position pos = (*list)->pos;
+	struct position pos2 = token->pos;
+	pos.newline = pos2.newline;
+	pos.whitespace = pos2.whitespace;
+	(*list)->pos = pos;
 	*tail = next;
 
 	return 0;
@@ -1537,8 +1622,8 @@ static struct token *parse_expansion(struct token *expansion, struct ident *name
 				p->argnum |= 1 << ARGNUM_CONSUME_EXPAND;
 		}
 	}
-	token = alloc_token(&expansion->pos);
-	token_type(token) = TOKEN_UNTAINT;
+	token = __alloc_token(0);
+	token->pos = (struct position){.type = TOKEN_UNTAINT};
 	token->ident = name;
 	token->next = &eof_token_entry;
 	*tail = token;
