@@ -255,24 +255,23 @@ static void expand_list(struct token **list)
 
 static void preprocessor_line(struct stream *stream, struct token **line);
 
-static struct token *collect_arg(struct token *prev, bool vararg, const struct position *pos)
+static struct token *collect_arg(struct token *prev, bool vararg, struct position pos)
 {
 	struct stream *stream = input_streams + prev->pos.stream;
 	struct token **p = &prev->next;
 	struct token *next;
-	int nesting = 0;
+	int nesting = vararg;
 
-	while (!eof_token(next = scan_next(p))) {
+	while (1) {
+		next = scan_next(p);
+		if (token_type(next) == TOKEN_STREAMBEGIN ||
+		    token_type(next) == TOKEN_STREAMEND ||
+		    token_type(next) == TOKEN_EOF)
+			break;
 		if (token_type(next) == TOKEN_DIRECTIVE) {
 			preprocessor_line(stream, p);
 			__free_token(next);	/* Free the '#' token */
 			continue;
-		}
-		switch (token_type(next)) {
-		case TOKEN_STREAMEND:
-		case TOKEN_STREAMBEGIN:
-			*p = &eof_token_entry;
-			return next;
 		}
 		if (false_nesting) {
 			*p = next->next;
@@ -280,17 +279,17 @@ static struct token *collect_arg(struct token *prev, bool vararg, const struct p
 			continue;
 		}
 		if (match_op(next, '(')) {
-			nesting++;
+			nesting += 2;
 		} else if (match_op(next, ')')) {
-			if (!nesting--)
+			if ((nesting -= 2) < 0)
 				break;
-		} else if (match_op(next, ',') && !nesting && !vararg) {
+		} else if (match_op(next, ',') && !nesting) {
 			break;
 		}
-		next->pos.stream = pos->stream;
-		next->pos.line = pos->line;
-		next->pos.pos = pos->pos;
-		next->pos.newline = 0;
+		next->pos.stream = pos.stream;
+		next->pos.line = pos.line;
+		next->pos.pos = pos.pos;
+		next->pos.newline = pos.newline;
 		p = &next->next;
 	}
 	*p = &eof_token_entry;
@@ -305,6 +304,15 @@ struct arg {
 	struct token *arg[3];
 };
 
+static inline struct position location(const struct position *p)
+{
+	return (struct position) {
+		.stream = p->stream,
+		.line = p->line,
+		.pos = p->pos
+	};
+}
+
 static int collect_arguments(struct token *what, int fixed, bool vararg, struct arg *args)
 {
 	struct token *start = scan_next(&what->next);
@@ -317,7 +325,7 @@ static int collect_arguments(struct token *what, int fixed, bool vararg, struct 
 	if (!match_op(start, '('))
 		return 0;
 	for (commas = 0; commas < fixed; commas++) {
-		next = collect_arg(start, false, &what->pos);
+		next = collect_arg(start, false, location(&what->pos));
 		if (token_type(next) != TOKEN_SPECIAL)
 			goto Eclosing;
 		args[commas + 1].arg[ARG_QUOTED] = start->next;
@@ -329,7 +337,7 @@ static int collect_arguments(struct token *what, int fixed, bool vararg, struct 
 		start = next;
 	}
 	if (commas == fixed) {
-		next = collect_arg(start, true, &what->pos);
+		next = collect_arg(start, true, location(&what->pos));
 		if (token_type(next) != TOKEN_SPECIAL)
 			goto Eclosing;
 		v = start->next;
