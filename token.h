@@ -109,6 +109,7 @@ enum token_type {
 	TOKEN_IF,
 	TOKEN_SKIP_GROUPS,
 	TOKEN_ELSE,
+	TOKEN_DIRECTIVE,
 };
 
 /* Combination tokens */

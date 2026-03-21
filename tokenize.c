@@ -790,6 +790,8 @@ static int get_one_special(int c, stream_t *stream)
 	/* Pass it on.. */
 	token = stream->token;
 	token_type(token) = TOKEN_SPECIAL;
+	if (value == '#' && token->pos.newline)
+		token_type(token) = TOKEN_DIRECTIVE;
 	token->special = value;
 	add_token(stream);
 	return next;

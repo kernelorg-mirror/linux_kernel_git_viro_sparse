@@ -263,12 +263,10 @@ static struct token *collect_arg(struct token *prev, bool vararg, const struct p
 	int nesting = 0;
 
 	while (!eof_token(next = scan_next(p))) {
-		if (next->pos.newline && match_op(next, '#')) {
-			if (!next->pos.noexpand) {
-				preprocessor_line(stream, p);
-				__free_token(next);	/* Free the '#' token */
-				continue;
-			}
+		if (token_type(next) == TOKEN_DIRECTIVE) {
+			preprocessor_line(stream, p);
+			__free_token(next);	/* Free the '#' token */
+			continue;
 		}
 		switch (token_type(next)) {
 		case TOKEN_STREAMEND:
@@ -1402,8 +1400,6 @@ static struct token *handle_hash(struct token **p, struct arg_state args[])
 			goto Equote;
 		__free_token(token);
 		token = *p = next;
-	} else {
-		token->pos.noexpand = 1;
 	}
 	return token;
 
@@ -2427,12 +2423,10 @@ static void do_preprocess(struct token **list)
 	while (!eof_token(next = scan_next(list))) {
 		struct stream *stream = input_streams + next->pos.stream;
 
-		if (next->pos.newline && match_op(next, '#')) {
-			if (!next->pos.noexpand) {
-				preprocessor_line(stream, list);
-				__free_token(next);	/* Free the '#' token */
-				continue;
-			}
+		if (token_type(next) == TOKEN_DIRECTIVE) {
+			preprocessor_line(stream, list);
+			__free_token(next);	/* Free the '#' token */
+			continue;
 		}
 
 		switch (token_type(next)) {
